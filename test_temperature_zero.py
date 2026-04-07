@@ -4,10 +4,14 @@ Test: Claude API temperature=0 determinism.
 Sends the same prompt N times with temperature=0 and checks whether
 all responses are identical (or near-identical).
 
+All API calls and results are logged to a SQLite database
+(default: temperature_zero_results.db).
+
 Usage:
     pytest test_temperature_zero.py -v
     pytest test_temperature_zero.py -v -k test_temperature_zero --repeats=5
     pytest test_temperature_zero.py -v --model=claude-sonnet-4-20250514
+    pytest test_temperature_zero.py -v --db=my_results.db
 
 Environment:
     ANTHROPIC_API_KEY  – required
@@ -15,7 +19,11 @@ Environment:
 
 import hashlib
 import os
+import sqlite3
+import time
+import uuid
 from collections import Counter
+from datetime import datetime, timezone
 
 import anthropic
 import pytest
@@ -38,6 +46,12 @@ def pytest_addoption(parser):
         default="claude-sonnet-4-20250514",
         help="Model to test (default: claude-sonnet-4-20250514)",
     )
+    parser.addoption(
+        "--db",
+        type=str,
+        default="temperature_zero_results.db",
+        help="SQLite database path for logging results (default: temperature_zero_results.db)",
+    )
 
 
 @pytest.fixture
@@ -59,11 +73,95 @@ def client():
 
 
 # ---------------------------------------------------------------------------
+# SQLite logging
+# ---------------------------------------------------------------------------
+
+def _init_db(path):
+    """Create tables if they don't exist."""
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS test_runs (
+            run_id        TEXT PRIMARY KEY,
+            started_at    TEXT NOT NULL,
+            model         TEXT NOT NULL,
+            repeats       INTEGER NOT NULL,
+            test_name     TEXT NOT NULL,
+            passed        INTEGER,          -- 1/0, filled after test
+            unique_count  INTEGER,
+            finished_at   TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS api_calls (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id        TEXT NOT NULL REFERENCES test_runs(run_id),
+            call_index    INTEGER NOT NULL,  -- 0-based repeat index
+            prompt        TEXT NOT NULL,
+            system_prompt TEXT,
+            max_tokens    INTEGER NOT NULL,
+            temperature   REAL NOT NULL,
+            response_text TEXT NOT NULL,
+            response_hash TEXT NOT NULL,     -- sha256
+            latency_ms    REAL NOT NULL,
+            created_at    TEXT NOT NULL
+        );
+    """)
+    conn.commit()
+    return conn
+
+
+@pytest.fixture(scope="session")
+def db(request):
+    """Session-scoped SQLite connection."""
+    path = request.config.getoption("--db")
+    conn = _init_db(path)
+    yield conn
+    conn.close()
+
+
+class RunLogger:
+    """Context manager that logs a single test run + its API calls."""
+
+    def __init__(self, conn, model, repeats, test_name):
+        self.conn = conn
+        self.run_id = uuid.uuid4().hex[:16]
+        self.model = model
+        self.repeats = repeats
+        self.test_name = test_name
+        self.started_at = datetime.now(timezone.utc).isoformat()
+
+    def log_call(self, index, prompt, response_text, latency_ms,
+                 *, system=None, max_tokens=256, temperature=0):
+        self.conn.execute(
+            """INSERT INTO api_calls
+               (run_id, call_index, prompt, system_prompt, max_tokens,
+                temperature, response_text, response_hash, latency_ms, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (self.run_id, index, prompt, system, max_tokens, temperature,
+             response_text, fingerprint(response_text), latency_ms,
+             datetime.now(timezone.utc).isoformat()),
+        )
+        self.conn.commit()
+
+    def finish(self, passed, unique_count):
+        self.conn.execute(
+            """INSERT INTO test_runs
+               (run_id, started_at, model, repeats, test_name,
+                passed, unique_count, finished_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (self.run_id, self.started_at, self.model, self.repeats,
+             self.test_name, int(passed), unique_count,
+             datetime.now(timezone.utc).isoformat()),
+        )
+        self.conn.commit()
+
+
+# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 def call_claude(client, model, prompt, *, system=None, max_tokens=256):
-    """Single Claude API call with temperature=0."""
+    """Single Claude API call with temperature=0. Returns (text, latency_ms)."""
     kwargs = dict(
         model=model,
         max_tokens=max_tokens,
@@ -72,8 +170,10 @@ def call_claude(client, model, prompt, *, system=None, max_tokens=256):
     )
     if system:
         kwargs["system"] = system
+    t0 = time.perf_counter()
     response = client.messages.create(**kwargs)
-    return response.content[0].text
+    latency_ms = (time.perf_counter() - t0) * 1000
+    return response.content[0].text, latency_ms
 
 
 def fingerprint(text):
@@ -101,53 +201,67 @@ CODE_PROMPT = (
 class TestTemperatureZero:
     """All calls use temperature=0; repeated calls should yield identical output."""
 
-    def test_simple_math(self, client, model, repeats):
+    def _run_prompt(self, client, model, repeats, db, test_name, prompt,
+                    *, max_tokens=256):
+        """Run a prompt N times, log to DB, return (responses, logger)."""
+        logger = RunLogger(db, model, repeats, test_name)
+        responses = []
+        for i in range(repeats):
+            text, latency_ms = call_claude(client, model, prompt,
+                                           max_tokens=max_tokens)
+            logger.log_call(i, prompt, text, latency_ms,
+                            max_tokens=max_tokens)
+            responses.append(text)
+        return responses, logger
+
+    def test_simple_math(self, client, model, repeats, db):
         """Arithmetic should be perfectly deterministic at temp=0."""
-        responses = [
-            call_claude(client, model, DETERMINISTIC_PROMPT)
-            for _ in range(repeats)
-        ]
+        responses, logger = self._run_prompt(
+            client, model, repeats, db, "simple_math", DETERMINISTIC_PROMPT)
         unique = set(responses)
 
         print(f"\n--- simple_math ({repeats} calls, {len(unique)} unique) ---")
         for r in responses:
             print(f"  [{fingerprint(r)[:12]}] {r!r}")
 
+        logger.finish(passed=len(unique) == 1, unique_count=len(unique))
+
         assert len(unique) == 1, (
             f"Expected identical responses at temperature=0, "
             f"got {len(unique)} unique out of {repeats}:\n"
             + "\n".join(f"  {r!r}" for r in unique)
         )
 
-    def test_factual_list(self, client, model, repeats):
+    def test_factual_list(self, client, model, repeats, db):
         """A constrained factual answer should be deterministic at temp=0."""
-        responses = [
-            call_claude(client, model, FACTUAL_PROMPT)
-            for _ in range(repeats)
-        ]
+        responses, logger = self._run_prompt(
+            client, model, repeats, db, "factual_list", FACTUAL_PROMPT)
         unique = set(responses)
 
         print(f"\n--- factual_list ({repeats} calls, {len(unique)} unique) ---")
         for r in responses:
             print(f"  [{fingerprint(r)[:12]}] {r!r}")
 
+        logger.finish(passed=len(unique) == 1, unique_count=len(unique))
+
         assert len(unique) == 1, (
             f"Expected identical responses at temperature=0, "
             f"got {len(unique)} unique out of {repeats}:\n"
             + "\n".join(f"  {r!r}" for r in unique)
         )
 
-    def test_code_generation(self, client, model, repeats):
+    def test_code_generation(self, client, model, repeats, db):
         """Code output should be deterministic at temp=0."""
-        responses = [
-            call_claude(client, model, CODE_PROMPT, max_tokens=512)
-            for _ in range(repeats)
-        ]
+        responses, logger = self._run_prompt(
+            client, model, repeats, db, "code_generation", CODE_PROMPT,
+            max_tokens=512)
         unique = set(responses)
 
         print(f"\n--- code_generation ({repeats} calls, {len(unique)} unique) ---")
         for i, r in enumerate(responses):
             print(f"  [{fingerprint(r)[:12]}] response {i} ({len(r)} chars)")
+
+        logger.finish(passed=len(unique) == 1, unique_count=len(unique))
 
         assert len(unique) == 1, (
             f"Expected identical responses at temperature=0, "
@@ -155,7 +269,7 @@ class TestTemperatureZero:
             + "\n".join(f"  ---\n  {r}\n" for r in unique)
         )
 
-    def test_determinism_summary(self, client, model, repeats):
+    def test_determinism_summary(self, client, model, repeats, db):
         """
         Run multiple diverse prompts and report an overall determinism rate.
         Fails if any prompt produces non-identical outputs.
@@ -168,12 +282,15 @@ class TestTemperatureZero:
             "Sort these numbers ascending: 5, 2, 8, 1, 9. Reply with only the sorted numbers.",
         ]
 
+        logger = RunLogger(db, model, repeats, "determinism_summary")
         failures = []
         for prompt in prompts:
-            responses = [
-                call_claude(client, model, prompt)
-                for _ in range(repeats)
-            ]
+            responses = []
+            for i in range(repeats):
+                text, latency_ms = call_claude(client, model, prompt)
+                logger.log_call(i, prompt, text, latency_ms)
+                responses.append(text)
+
             unique = set(responses)
             counts = Counter(responses)
 
@@ -183,6 +300,8 @@ class TestTemperatureZero:
 
             if len(unique) > 1:
                 failures.append((prompt, unique))
+
+        logger.finish(passed=len(failures) == 0, unique_count=len(failures))
 
         assert not failures, (
             f"{len(failures)}/{len(prompts)} prompts produced non-deterministic "
