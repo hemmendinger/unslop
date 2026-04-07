@@ -87,6 +87,7 @@ def _init_db(path):
             run_id        TEXT PRIMARY KEY,
             started_at    TEXT NOT NULL,
             model         TEXT NOT NULL,
+            temperature   REAL NOT NULL,
             repeats       INTEGER NOT NULL,
             test_name     TEXT NOT NULL,
             passed        INTEGER,          -- 1/0, filled after test
@@ -122,37 +123,38 @@ def db(request):
 
 
 class RunLogger:
-    """Context manager that logs a single test run + its API calls."""
+    """Logs a single test run + its API calls to SQLite."""
 
-    def __init__(self, conn, model, repeats, test_name):
+    def __init__(self, conn, model, temperature, repeats, test_name):
         self.conn = conn
         self.run_id = uuid.uuid4().hex[:16]
         self.model = model
+        self.temperature = temperature
         self.repeats = repeats
         self.test_name = test_name
         self.started_at = datetime.now(timezone.utc).isoformat()
 
     def log_call(self, index, prompt, response_text, latency_ms,
-                 *, system=None, max_tokens=256, temperature=0):
+                 *, system=None, max_tokens=256):
         self.conn.execute(
             """INSERT INTO api_calls
                (run_id, call_index, prompt, system_prompt, max_tokens,
                 temperature, response_text, response_hash, latency_ms, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (self.run_id, index, prompt, system, max_tokens, temperature,
-             response_text, fingerprint(response_text), latency_ms,
-             datetime.now(timezone.utc).isoformat()),
+            (self.run_id, index, prompt, system, max_tokens,
+             self.temperature, response_text, fingerprint(response_text),
+             latency_ms, datetime.now(timezone.utc).isoformat()),
         )
         self.conn.commit()
 
     def finish(self, passed, unique_count):
         self.conn.execute(
             """INSERT INTO test_runs
-               (run_id, started_at, model, repeats, test_name,
+               (run_id, started_at, model, temperature, repeats, test_name,
                 passed, unique_count, finished_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (self.run_id, self.started_at, self.model, self.repeats,
-             self.test_name, int(passed), unique_count,
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (self.run_id, self.started_at, self.model, self.temperature,
+             self.repeats, self.test_name, int(passed), unique_count,
              datetime.now(timezone.utc).isoformat()),
         )
         self.conn.commit()
@@ -162,12 +164,15 @@ class RunLogger:
 # Helpers
 # ---------------------------------------------------------------------------
 
+TEMPERATURE = 0
+
+
 def call_claude(client, model, prompt, *, system=None, max_tokens=256):
-    """Single Claude API call with temperature=0. Returns (text, latency_ms)."""
+    """Single Claude API call with temperature=TEMPERATURE. Returns (text, latency_ms)."""
     kwargs = dict(
         model=model,
         max_tokens=max_tokens,
-        temperature=0,
+        temperature=TEMPERATURE,
         messages=[{"role": "user", "content": prompt}],
     )
     if system:
@@ -206,7 +211,7 @@ class TestTemperatureZero:
     def _run_prompt(self, client, model, repeats, db, test_name, prompt,
                     *, max_tokens=256):
         """Run a prompt N times, log to DB, return (responses, logger)."""
-        logger = RunLogger(db, model, repeats, test_name)
+        logger = RunLogger(db, model, TEMPERATURE, repeats, test_name)
         responses = []
         for i in range(repeats):
             text, latency_ms = call_claude(client, model, prompt,
@@ -284,7 +289,7 @@ class TestTemperatureZero:
             "Sort these numbers ascending: 5, 2, 8, 1, 9. Reply with only the sorted numbers.",
         ]
 
-        logger = RunLogger(db, model, repeats, "determinism_summary")
+        logger = RunLogger(db, model, TEMPERATURE, repeats, "determinism_summary")
         failures = []
         for prompt in prompts:
             responses = []
@@ -331,14 +336,15 @@ def _print_runs(db_path):
         return
 
     # header
-    print(f"{'RUN ID':<18} {'STARTED':<22} {'MODEL':<32} {'TEST':<22} "
+    print(f"{'RUN ID':<18} {'STARTED':<22} {'MODEL':<32} {'TEMP':>5}  {'TEST':<22} "
           f"{'REPS':>4}  {'UNIQ':>4}  {'RESULT':<6}")
-    print("-" * 120)
+    print("-" * 130)
     for r in rows:
         status = "PASS" if r["passed"] else "FAIL"
         started = r["started_at"][:19].replace("T", " ")
+        temp = r["temperature"]
         print(f"{r['run_id']:<18} {started:<22} {r['model']:<32} "
-              f"{r['test_name']:<22} {r['repeats']:>4}  "
+              f"{temp:>5.1f}  {r['test_name']:<22} {r['repeats']:>4}  "
               f"{r['unique_count']:>4}  {status:<6}")
 
     print(f"\nTotal runs: {len(rows)}  |  "
@@ -366,14 +372,15 @@ def _print_calls(db_path, *, run_id=None, limit=50):
         print("No API calls recorded" + (f" for run {run_id}." if run_id else "."))
         return
 
-    print(f"{'RUN ID':<18} {'#':>3}  {'HASH':<14} {'LATENCY':>9}  "
+    print(f"{'RUN ID':<18} {'#':>3}  {'TEMP':>5}  {'HASH':<14} {'LATENCY':>9}  "
           f"{'PROMPT':<40} {'RESPONSE'}")
-    print("-" * 130)
+    print("-" * 140)
     for r in rows:
         prompt_short = r["prompt"][:38] + ".." if len(r["prompt"]) > 40 else r["prompt"]
         resp_short = r["response_text"][:60].replace("\n", "\\n")
         print(f"{r['run_id']:<18} {r['call_index']:>3}  "
-              f"{r['response_hash'][:12]:<14} {r['latency_ms']:>8.0f}ms  "
+              f"{r['temperature']:>5.1f}  {r['response_hash'][:12]:<14} "
+              f"{r['latency_ms']:>8.0f}ms  "
               f"{prompt_short:<40} {resp_short}")
 
     conn.close()
