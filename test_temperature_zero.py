@@ -17,9 +17,11 @@ Environment:
     ANTHROPIC_API_KEY  – required
 """
 
+import argparse as _argparse
 import hashlib
 import os
 import sqlite3
+import sys
 import time
 import uuid
 from collections import Counter
@@ -311,3 +313,99 @@ class TestTemperatureZero:
                 for p, u in failures
             )
         )
+
+
+# ---------------------------------------------------------------------------
+# CLI: python test_temperature_zero.py [--db FILE] [--print-runs | --print-calls]
+# ---------------------------------------------------------------------------
+
+def _print_runs(db_path):
+    """Print a summary table of all test runs."""
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        "SELECT * FROM test_runs ORDER BY started_at"
+    ).fetchall()
+    if not rows:
+        print("No test runs recorded yet.")
+        return
+
+    # header
+    print(f"{'RUN ID':<18} {'STARTED':<22} {'MODEL':<32} {'TEST':<22} "
+          f"{'REPS':>4}  {'UNIQ':>4}  {'RESULT':<6}")
+    print("-" * 120)
+    for r in rows:
+        status = "PASS" if r["passed"] else "FAIL"
+        started = r["started_at"][:19].replace("T", " ")
+        print(f"{r['run_id']:<18} {started:<22} {r['model']:<32} "
+              f"{r['test_name']:<22} {r['repeats']:>4}  "
+              f"{r['unique_count']:>4}  {status:<6}")
+
+    print(f"\nTotal runs: {len(rows)}  |  "
+          f"Passed: {sum(1 for r in rows if r['passed'])}  |  "
+          f"Failed: {sum(1 for r in rows if not r['passed'])}")
+    conn.close()
+
+
+def _print_calls(db_path, *, run_id=None, limit=50):
+    """Print individual API calls, optionally filtered by run_id."""
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    if run_id:
+        rows = conn.execute(
+            "SELECT * FROM api_calls WHERE run_id = ? ORDER BY call_index",
+            (run_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM api_calls ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+    if not rows:
+        print("No API calls recorded" + (f" for run {run_id}." if run_id else "."))
+        return
+
+    print(f"{'RUN ID':<18} {'#':>3}  {'HASH':<14} {'LATENCY':>9}  "
+          f"{'PROMPT':<40} {'RESPONSE'}")
+    print("-" * 130)
+    for r in rows:
+        prompt_short = r["prompt"][:38] + ".." if len(r["prompt"]) > 40 else r["prompt"]
+        resp_short = r["response_text"][:60].replace("\n", "\\n")
+        print(f"{r['run_id']:<18} {r['call_index']:>3}  "
+              f"{r['response_hash'][:12]:<14} {r['latency_ms']:>8.0f}ms  "
+              f"{prompt_short:<40} {resp_short}")
+
+    conn.close()
+
+
+if __name__ == "__main__":
+    p = _argparse.ArgumentParser(
+        description="View temperature=0 test results from the SQLite log.",
+        epilog="To run tests: pytest test_temperature_zero.py -v -s",
+    )
+    p.add_argument("--db", default="temperature_zero_results.db",
+                    help="SQLite database path (default: temperature_zero_results.db)")
+
+    sub = p.add_subparsers(dest="command")
+
+    sub.add_parser("runs", help="Print summary of all test runs")
+
+    calls_p = sub.add_parser("calls", help="Print individual API calls")
+    calls_p.add_argument("--run-id", help="Filter to a specific run ID")
+    calls_p.add_argument("--limit", type=int, default=50,
+                         help="Max rows to show (default: 50)")
+
+    args = p.parse_args()
+
+    if not os.path.exists(args.db):
+        print(f"Database not found: {args.db}", file=sys.stderr)
+        print("Run the tests first:  pytest test_temperature_zero.py -v -s",
+              file=sys.stderr)
+        sys.exit(1)
+
+    if args.command == "calls":
+        _print_calls(args.db, run_id=args.run_id, limit=args.limit)
+    else:
+        # default to "runs"
+        _print_runs(args.db)
